@@ -3,8 +3,10 @@
     usbnet ls                       list devices on the gateway
     usbnet url esp32                print the rfc2217:// URL (for pyserial, esptool, PlatformIO, ...)
     usbnet monitor esp32 -b 115200  interactive serial monitor
+    usbnet reset esp32              reset the board (pulse RTS/EN), e.g. to see its boot log in a monitor
     usbnet tty esp32                make a local pseudo-terminal (e.g. /tmp/usbnet/esp32) for tools that need a tty
-    usbnet esptool esp32 -- flash_id          run esptool against the device
+    usbnet esptool esp32 -- flash-id          run esptool against the device
+    usbnet launcher left 500        USB missile launcher: up/down/left/right [ms], fire, stop, led on|off
 """
 
 from __future__ import annotations
@@ -28,6 +30,27 @@ class UsbnetError(Exception):
 
 def gateway_host(arg: str | None) -> str:
     return arg or os.environ.get("USBNET_HOST") or DEFAULT_HOST
+
+
+def launcher_action(host: str, action: str, ms: int | None = None, on: bool | None = None) -> dict:
+    q = []
+    if ms is not None:
+        q.append(f"ms={ms}")
+    if on is not None:
+        q.append(f"on={int(on)}")
+    url = f"http://{host}:{API_PORT}/launcher/{action}" + ("?" + "&".join(q) if q else "")
+    req = urllib.request.Request(url, method="POST", data=b"")
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        try:
+            msg = json.load(e).get("error", str(e))
+        except ValueError:
+            msg = str(e)
+        raise UsbnetError(msg) from e
+    except (urllib.error.URLError, OSError) as e:
+        raise UsbnetError(f"cannot reach usbnet gateway at {url}: {e}") from e
 
 
 def fetch_devices(host: str, timeout: float = 5.0) -> list[dict]:
@@ -69,9 +92,10 @@ def pick(devices: list[dict], query: str | None) -> dict:
 def format_table(devices: list[dict]) -> str:
     if not devices:
         return "no serial devices on the gateway"
-    rows = [("NAME", "URL", "USB ID", "PRODUCT", "SERIAL")]
+    rows = [("NAME", "KIND", "URL", "USB ID", "PRODUCT", "SERIAL")]
     for d in devices:
-        rows.append((d["name"], d["url"], f"{d['vid']}:{d['pid']}", d.get("product", "")[:32], d.get("serial", "")))
+        rows.append((d["name"], d.get("kind", "serial"), d["url"], f"{d['vid']}:{d['pid']}",
+                     d.get("product", "")[:32], d.get("serial", "")))
     widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
     return "\n".join("  ".join(c.ljust(w) for c, w in zip(r, widths)).rstrip() for r in rows)
 
@@ -103,10 +127,17 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("device", nargs="?")
     p.add_argument("-b", "--baud", type=int, default=115200)
 
+    p = sub.add_parser("reset", help="reset an ESP-style board by pulsing RTS (EN)")
+    p.add_argument("device", nargs="?")
+
     p = sub.add_parser("tty", help="bridge a device to a local pseudo-terminal until Ctrl-C")
     p.add_argument("device", nargs="?")
     p.add_argument("-b", "--baud", type=int, default=115200)
     p.add_argument("--link", help="symlink path for the pty (default /tmp/usbnet/<name>)")
+
+    p = sub.add_parser("launcher", help="USB missile launcher: up/down/left/right [ms], fire, stop, led on|off")
+    p.add_argument("action", choices=["up", "down", "left", "right", "fire", "stop", "led"])
+    p.add_argument("value", nargs="?", help="milliseconds for moves (default 300), on/off for led")
 
     p = sub.add_parser("esptool", help="run esptool against a device: usbnet esptool <dev> -- <esptool args>")
     p.add_argument("device", nargs="?")
@@ -115,11 +146,19 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     host = gateway_host(a.host)
     try:
+        if a.cmd == "launcher":
+            ms = on = None
+            if a.action == "led":
+                on = (a.value or "on").lower() not in ("off", "0", "false")
+            elif a.value:
+                ms = int(a.value)
+            print(json.dumps(launcher_action(host, a.action, ms=ms, on=on)))
+            return 0
         devices = fetch_devices(host)
         if a.cmd == "ls":
             print(json.dumps(devices, indent=2) if a.json else format_table(devices))
             return 0
-        dev = pick(devices, a.device)
+        dev = pick([d for d in devices if d.get("kind", "serial") == "serial"], a.device)
         if a.cmd == "url":
             print(dev["url"])
             return 0
@@ -127,6 +166,17 @@ def main(argv: list[str] | None = None) -> int:
             print(f"--- {dev['name']} {dev['url']} @ {a.baud} (Ctrl-] quits)", file=sys.stderr)
             return subprocess.call([sys.executable, "-m", "serial.tools.miniterm", "--raw", "--eol", "LF",
                                     dev["url"], str(a.baud)])
+        if a.cmd == "reset":
+            import time
+            import serial
+            s = serial.serial_for_url(dev["url"], 115200, timeout=1)
+            s.dtr = False
+            s.rts = True
+            time.sleep(0.2)
+            s.rts = False
+            s.close()
+            print(f"reset {dev['name']}")
+            return 0
         if a.cmd == "tty":
             from .bridge import run_bridge
             link = a.link or os.path.join("/tmp/usbnet", dev["name"])

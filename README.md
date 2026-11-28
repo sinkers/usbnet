@@ -6,8 +6,9 @@ them as if they were plugged into your laptop.
 
 ```
  ESP32 ──USB──▶ Raspberry Pi (gateway) ══ LAN ══▶ Mac
-               usbnet-gw + ser2net               usbnet ls / monitor / esptool / tty
-               RFC2217 on :4001, :4002 …         pyserial, esptool, PlatformIO speak rfc2217:// natively
+               usbnet-gw +                       usbnet ls / monitor / esptool / tty / reset
+               esp_rfc2217_server per device     pyserial, esptool, PlatformIO speak rfc2217:// natively
+               RFC2217 on :4001, :4002 …
                device list on :3241
 ```
 
@@ -18,7 +19,8 @@ into a VM. So usbnet bridges each device **class** to what macOS can consume nat
 
 | Class | Transport | On the Mac | Status |
 |---|---|---|---|
-| Serial (ESP32, USB-UART, GPS, ...) | RFC2217 via ser2net | `rfc2217://` URL, serial monitor, local pty | **working** |
+| Serial (ESP32, USB-UART, GPS, ...) | RFC2217 via Espressif's `esp_rfc2217_server` | `rfc2217://` URL, serial monitor, local pty, esptool flashing | **working** |
+| USB missile launcher (Dream Cheeky/Syntek `2123:1010`) | driven on the gateway, HTTP API | `usbnet launcher left 500`, `usbnet launcher fire` | **working** |
 | Storage (USB sticks, SD readers) | SMB share of the mounted volume | Finder / `mount_smbfs` | planned |
 | Anything else | USB/IP (Linux clients only) | Linux VM on the Mac | gateway shares them already |
 
@@ -31,7 +33,7 @@ Raspberry Pi OS / Debian with Python 3. From this repo:
 ```bash
 make gateway HOST=pi@printpi.local      # rsyncs gateway/ to the Pi and runs install.sh with sudo
 ```
-This installs `ser2net`, `usbip`, the `usbnet-gw` daemon and its systemd units, and creates `/etc/usbnet/`.
+This installs `usbip`, esptool (for `esp_rfc2217_server`) in `/opt/usbnet-esp`, the `usbnet-gw` daemon and its systemd units, and creates `/etc/usbnet/`.
 
 ### Client (your Mac)
 ```bash
@@ -42,32 +44,43 @@ export USBNET_HOST=printpi.local        # default; set if your gateway is called
 ### Use it
 ```bash
 usbnet ls
-# NAME              URL                           USB ID     PRODUCT                 SERIAL
-# ft232r-a5069rr4   rfc2217://printpi.local:4001  0403:6001  FT232R USB UART         A5069RR4
+# NAME        KIND      URL                                           USB ID     PRODUCT                 SERIAL
+# fuel-esp32  serial    rfc2217://printpi.local:4001?ign_set_control  0403:6001  FT232 Serial (UART) IC  A5069RR4
+# launcher    launcher  http://printpi.local:3241/launcher            2123:1010  USB Missile Launcher
 
-usbnet monitor ft232r -b 115200        # interactive monitor (Ctrl-] quits); names match by prefix/substring
-usbnet esptool ft232r -- chip_id       # esptool with --port rfc2217://... filled in
-usbnet esptool ft232r -- write_flash 0x0 firmware.bin
-usbnet url ft232r                      # just the URL, for other tools
-usbnet tty ft232r                      # local pty at /tmp/usbnet/ft232r for screen/minicom/picocom
+usbnet monitor fuel -b 115200          # interactive monitor (Ctrl-] quits); names match by prefix/substring
+usbnet reset fuel                      # pulse EN to reboot the board (opening the port no longer resets it)
+usbnet esptool fuel -- chip-id         # esptool with --port rfc2217://... filled in
+usbnet esptool fuel -- write-flash 0x0 firmware.bin
+usbnet url fuel                        # just the URL, for other tools
+usbnet tty fuel                        # local pty at /tmp/usbnet/fuel-esp32 for screen/minicom/picocom
+
+usbnet launcher left 500               # move for 500 ms (up/down/left/right, max 5000)
+usbnet launcher fire                   # one shot (takes ~4 s)
+usbnet launcher led on                 # / off
 ```
 
 Other tools with the URL:
 ```bash
-esptool.py --port rfc2217://printpi.local:4001 flash_id
-pio run -t upload --upload-port rfc2217://printpi.local:4001
-python -c 'import serial; s = serial.serial_for_url("rfc2217://printpi.local:4001", 115200); print(s.readline())'
+esptool --port 'rfc2217://printpi.local:4001?ign_set_control' flash-id
+pio run -t upload --upload-port 'rfc2217://printpi.local:4001?ign_set_control'
+python -c 'import serial; s = serial.serial_for_url("rfc2217://printpi.local:4001?ign_set_control", 115200); print(s.readline())'
 ```
-`idf.py -p rfc2217://printpi.local:4001 flash monitor` works too (ESP-IDF uses esptool/pyserial underneath).
+`idf.py -p 'rfc2217://printpi.local:4001?ign_set_control' flash monitor` works too. Keep `?ign_set_control`: Espressif's
+server doesn't acknowledge DTR/RTS changes, and without it pyserial times out on open ("timeout while waiting for option 'control'").
 
 ## How the gateway works
 - `usbnet-gw` polls `/sys/class/tty` every 2 s for `ttyUSB*`/`ttyACM*` devices and reads their udev properties.
 - Each device gets a **stable name** (chip + USB serial number, or chip + USB port path when the chip has no serial) and a **stable
   TCP port** starting at 4001. Both are remembered in `/var/lib/usbnet/state.json`, so a board keeps its port across replugs and reboots.
-- It writes `/etc/usbnet/ser2net.yaml` (one RFC2217 accepter per device, opening the `/dev/serial/by-id` link) and sends ser2net a
-  SIGHUP, which keeps existing sessions open.
+- It runs one `esp_rfc2217_server` per device on its port (opening the `/dev/serial/by-id` link), restarts it if it dies and stops it
+  when the device goes. Espressif's server is used rather than ser2net because it performs the ESP bootloader reset (DTR/RTS timing)
+  on the gateway; done across the network, esptool fails with "Wrong boot mode detected (0x8)". That was tested: ser2net failed,
+  esp_rfc2217_server flashes fine.
+- A Dream Cheeky/Syntek USB missile launcher is found through `/dev/hidraw*` and driven with HID output reports
+  (`POST /launcher/<up|down|left|right|fire|stop|led>?ms=&on=`). Add its `vid:pid` to `exclude` so USB/IP leaves it alone.
 - `GET http://<gateway>:3241/devices` returns the list as JSON; `/health` for monitoring.
-- One client per device at a time; a new connection kicks the old one (`kickolduser`).
+- One client per device at a time.
 
 ### Configuration (`/etc/usbnet/`)
 | File | Purpose |
@@ -75,20 +88,20 @@ python -c 'import serial; s = serial.serial_for_url("rfc2217://printpi.local:400
 | `names` | friendly names: `<serial-or-by-id-or-default-name> <name>`, e.g. `A5069RR4 fuel-esp32` |
 | `exclude` | `vid:pid` per line to keep local: not published on RFC2217 or USB/IP (e.g. a 3D printer used by local OctoPrint) |
 | `usbip-force` | `vid:pid` of serial devices to share over USB/IP instead of RFC2217 |
-| `ser2net.yaml` | generated; don't edit |
 
 ### Services
 | Unit | Port | |
 |---|---|---|
-| `usbnet-gw` | 3241/tcp | device list API; writes ser2net config |
-| `ser2net` | 4001+/tcp | RFC2217 per serial device |
+| `usbnet-gw` | 3241/tcp | device list + launcher API; supervises the RFC2217 servers |
+| `esp_rfc2217_server` (children of usbnet-gw) | 4001+/tcp | RFC2217 per serial device |
 | `usbipd` | 3240/tcp | USB/IP for non-serial devices; `usbip-autobind` skips hubs, cameras, serial and excluded devices |
 
-Logs: `journalctl -u usbnet-gw -u ser2net`, `journalctl -t usbip-autobind`.
+Logs: `journalctl -u usbnet-gw`, `journalctl -t usbip-autobind`.
 
 ## ESP32 notes
-- Boards with a USB-UART bridge (CP2102, CH340, CH9102, FT232) work best: esptool resets them into the bootloader with DTR/RTS,
-  which RFC2217 carries.
+- Boards with a USB-UART bridge (CP2102, CH340, CH9102, FT232) work best: the gateway's Espressif server resets them into the
+  bootloader with DTR/RTS locally. Tested: ESP32-S3 behind an FT232R, `chip-id` and the flasher stub over the network.
+- Opening the port does not reset the board (DTR/RTS stay put). Use `usbnet reset <name>` to reboot it and catch the boot log.
 - Boards using the chip's **native USB** (ESP32-S2/S3/C3/C6 "USB-Serial/JTAG", `303a:1001`) re-enumerate during reset. The gateway
   keeps the same name/port when it comes back, but esptool may lose the connection mid-reset; use `--before usb_reset` or the
   UART port on dev kits that have both.

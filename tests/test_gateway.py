@@ -66,12 +66,36 @@ def test_names_file_aliases_by_serial():
     assert out[0]["name"] == "fuel-esp32"
 
 
-def test_render_ser2net_has_rfc2217_accepter_and_stable_path():
-    y = g.render_ser2net([{"name": "cp210x-0001", "port": 4001, "path": "/dev/serial/by-id/x"}], 115200)
-    assert "accepter: telnet(rfc2217),tcp,4001" in y
-    assert "connector: serialdev,/dev/serial/by-id/x,115200n81,local" in y
+def test_server_cmd():
+    assert g.server_cmd("/opt/x/esp_rfc2217_server", 4001, "/dev/serial/by-id/a") == \
+        ["/opt/x/esp_rfc2217_server", "-p", "4001", "/dev/serial/by-id/a"]
 
 
-def test_render_ser2net_empty_is_still_valid_document():
-    y = g.render_ser2net([], 115200)
-    assert "define:" in y  # ser2net refuses a YAML document with no entries
+def test_launcher_report_is_report0_plus_8_bytes():
+    assert g.launcher_report(0x02, 0x10) == bytes([0, 0x02, 0x10, 0, 0, 0, 0, 0, 0])
+
+
+def test_find_launcher(tmp_path):
+    for n, hid in (("hidraw0", "0003:0000046D:0000C52B"), ("hidraw1", "0003:00002123:00001010")):
+        (tmp_path / n / "device").mkdir(parents=True)
+        (tmp_path / n / "device" / "uevent").write_text(f"DRIVER=hid-generic\nHID_ID={hid}\n")
+    assert g.find_launcher(tmp_path) == "/dev/hidraw1"
+
+
+def test_launcher_rejects_unknown_action(monkeypatch):
+    l = g.Launcher()
+    monkeypatch.setattr(l, "path", lambda: "/dev/null")
+    monkeypatch.setattr(l, "_send", lambda *a: None)
+    import pytest
+    with pytest.raises(ValueError):
+        l.run("dance")
+
+
+def test_launcher_move_is_clamped(monkeypatch):
+    l = g.Launcher()
+    sent = []
+    monkeypatch.setattr(l, "path", lambda: "/dev/null")
+    monkeypatch.setattr(l, "_send", lambda p, *d: sent.append(d))
+    monkeypatch.setattr(g.time, "sleep", lambda s: None)
+    assert l.run("left", ms=99999) == {"action": "left", "ms": g.MAX_MOVE_MS}
+    assert sent == [(0x02, 0x04), (0x02, 0x20)]

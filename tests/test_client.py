@@ -31,3 +31,4 @@ def test_pick_single_device_without_name():
 def test_table_lists_urls():
     t = cli.format_table(DEVS)
     assert "rfc2217://printpi.local:4002" in t and t.splitlines()[0].startswith("NAME")
+    assert "KIND" in t.splitlines()[0]

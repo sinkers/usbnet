@@ -1,6 +1,6 @@
 [Unit]
-Description=usbnet gateway: publish USB serial devices over RFC2217 and list them on :3241
-After=network-online.target ser2net.service
+Description=usbnet gateway: USB serial over RFC2217, launcher control, device list on :3241
+After=network-online.target
 Wants=network-online.target
 
 [Service]

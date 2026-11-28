@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "usbnet"
-version = "0.1.0"
+version = "0.2.0"
 description = "Use USB serial devices (ESP32s, USB-serial adapters) plugged into a Raspberry Pi from your Mac or Linux box"
 readme = "README.md"
 license = "MIT"

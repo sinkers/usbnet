@@ -6,7 +6,10 @@ set -euo pipefail
 cd "$(dirname "$0")"
 [[ $EUID -eq 0 ]] || { echo "run as root (sudo)"; exit 1; }
 
-DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ser2net usbip >/dev/null
+DEBIAN_FRONTEND=noninteractive apt-get install -y -qq usbip python3-venv >/dev/null
+# Espressif's RFC2217 server (part of esptool) serves each serial device.
+[[ -x /opt/usbnet-esp/bin/esp_rfc2217_server ]] || python3 -m venv /opt/usbnet-esp
+/opt/usbnet-esp/bin/pip install -q --upgrade esptool
 
 install -d /etc/usbnet /var/lib/usbnet
 install -m 755 usbnet_gw.py /usr/local/sbin/usbnet-gw
@@ -36,15 +39,10 @@ if [[ -f /etc/usbip-share/exclude && ! -L /etc/usbip-share/exclude ]]; then
   ln -s /etc/usbnet/exclude /etc/usbip-share/exclude
 fi
 
-# ser2net: use the generated config, reload on HUP.
-touch /etc/usbnet/ser2net.yaml
-if grep -q '^CONFFILE=' /etc/default/ser2net 2>/dev/null; then
-  sed -i 's|^CONFFILE=.*|CONFFILE="/etc/usbnet/ser2net.yaml"|' /etc/default/ser2net
-else
-  echo 'CONFFILE="/etc/usbnet/ser2net.yaml"' >> /etc/default/ser2net
-fi
-install -d /etc/systemd/system/ser2net.service.d
-install -m 644 systemd/ser2net.service.d/usbnet.conf /etc/systemd/system/ser2net.service.d/usbnet.conf
+# Earlier versions used ser2net; it is no longer needed. Stop the old daemon first so it can't restart it.
+systemctl stop usbnet-gw 2>/dev/null || true
+if systemctl is-enabled -q ser2net 2>/dev/null; then systemctl disable -q --now ser2net; fi
+rm -rf /etc/systemd/system/ser2net.service.d /etc/usbnet/ser2net.yaml
 
 echo usbip_host > /etc/modules-load.d/usbip.conf
 install -m 644 systemd/usbnet-gw.service systemd/usbipd.service systemd/usbip-bind@.service /etc/systemd/system/
@@ -52,8 +50,8 @@ install -m 644 udev/90-usbip-autobind.rules /etc/udev/rules.d/
 
 systemctl daemon-reload
 udevadm control --reload
-systemctl enable -q ser2net usbipd usbnet-gw
-systemctl restart ser2net usbipd usbnet-gw
+systemctl enable -q usbipd usbnet-gw
+systemctl restart usbipd usbnet-gw
 sleep 2
-systemctl --no-pager --lines=0 status ser2net usbipd usbnet-gw | grep -E '●|Active:'
+systemctl --no-pager --lines=0 status usbipd usbnet-gw | grep -E '●|Active:'
 curl -s localhost:3241/health; echo
