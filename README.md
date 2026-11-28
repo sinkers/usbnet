@@ -54,6 +54,7 @@ usbnet esptool fuel -- chip-id         # esptool with --port rfc2217://... fille
 usbnet esptool fuel -- write-flash 0x0 firmware.bin
 usbnet url fuel                        # just the URL, for other tools
 usbnet tty fuel                        # local pty at /tmp/usbnet/fuel-esp32 for screen/minicom/picocom
+usbnet run arduino -- arduino-cli upload -p {port} -b arduino:avr:uno MySketch   # Arduino Uno upload
 
 usbnet launcher left 500               # move for 500 ms (up/down/left/right, max 5000)
 usbnet launcher fire                   # one shot (takes ~4 s)
@@ -113,12 +114,29 @@ Logs: `journalctl -u usbnet-gw`, `journalctl -t usbip-autobind`.
 | esptool 5.7 | `usbnet esptool` / `rfc2217://` URL | works: `chip-id`, flasher stub, `read-flash` 256 KB at 115200 and 460800 byte-identical |
 | esptool at 921600 | `-b 921600` | **unreliable**: "Digest mismatch" on a 1 MB read, "Read more than expected" on a 256 KB read. Use the default 460800 |
 | pyserial | `serial_for_url("rfc2217://...?ign_set_control")` | works |
-| avrdude / `arduino-cli upload` to an AVR (Uno R3) | `usbnet run <dev> --reset-on-write -- avrdude ... -P {port}` | **doesn't work**: the reset reaches the bootloader, but replies to avrdude's early sync bytes arrive after it has drained its input and every later reply is one out ("expect=0x10, resp=0x04"). Fix planned: run avrdude on the gateway |
-| `arduino-cli monitor` / Arduino IDE serial monitor | `usbnet run <dev> -- arduino-cli monitor -p {port}` | **doesn't work**: it asks the pty for modem bits (`TIOCMGET`), which a pty doesn't have |
+| `arduino-cli upload` to an AVR (Uno R3) | `usbnet run <dev> -- arduino-cli upload -p {port} -b arduino:avr:uno <sketch>` | works: 3/3 uploads of a 2.2 KB sketch in 6.0-7.7 s, sketch confirmed running over serial |
+| avrdude 6.3 write + verify | `usbnet run <dev> -- avrdude -c arduino -p atmega328p -P {port} -b 115200 -U flash:w:x.hex:i` | works: 5594 bytes written and verified in 5.4 s; signature read 3/3 |
+| `arduino-cli monitor` / Arduino IDE serial monitor | `usbnet run <dev> -- arduino-cli monitor -p {port}` | **doesn't work**: it asks the pty for modem bits (`TIOCMGET`), which a pty doesn't have. Use `usbnet monitor` |
 | screen, minicom, picocom | `usbnet tty <dev>` then open `/tmp/usbnet/<dev>` | not tested yet |
 
 Opening an RFC2217 session to the gateway resets the board (pyserial asserts DTR on open and the server runs its reset
 sequence), as a local USB port usually does.
+
+## How AVR uploads work over the network
+avrdude resets an Uno by toggling DTR when it opens the port, then expects the bootloader within about a second. A pty can't
+carry DTR, so `usbnet run` does it for uploaders (avrdude, `arduino-cli upload`; `--reset-on-write` for anything else):
+
+1. When the tool first writes after 2 s of quiet, the bridge holds the write and reconnects the RFC2217 session. Opening a
+   session makes the gateway's server run the reset sequence on the Pi.
+2. It waits 0.3 s for the bootloader, then forwards only the tool's **latest** write, collapsed to one copy if the pty merged
+   several retries (`30 20 30 20` becomes `30 20`). Forwarding every held retry gets one reply per retry; avrdude has already
+   drained its input past the early ones, and every later reply is one step out (`expect=0x10, resp=0x04`).
+3. After that, bytes pass straight through.
+
+`USBNET_TRACE=1` logs every byte in each direction with timestamps; that trace is how the off-by-one was found.
+
+Restoring a full 32 KB flash dump fails at 0x7E80 because it includes the Optiboot bootloader (0x7E00-0x7FFF), which won't
+overwrite itself. Write only the sketch region.
 
 ## Security
 RFC2217, the device API and USB/IP are **unauthenticated and unencrypted**. Run the gateway on a trusted LAN or tailnet only and

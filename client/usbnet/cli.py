@@ -4,7 +4,7 @@
     usbnet url esp32                print the rfc2217:// URL (for pyserial, esptool, PlatformIO, ...)
     usbnet monitor esp32 -b 115200  interactive serial monitor
     usbnet reset esp32              reset the board (pulse RTS/EN), e.g. to see its boot log in a monitor
-    usbnet run uno -- arduino-cli monitor -p {port} -c baudrate=115200   any tool that needs a port path
+    usbnet run uno -- arduino-cli upload -p {port} -b arduino:avr:uno Blink   any tool that needs a port path
     usbnet tty esp32                make a local pseudo-terminal (e.g. /tmp/usbnet/esp32) for tools that need a tty
     usbnet esptool esp32 -- flash-id          run esptool against the device
     usbnet launcher left 500        USB missile launcher: up/down/left/right [ms], fire, stop, led on|off
@@ -101,6 +101,12 @@ def format_table(devices: list[dict]) -> str:
     return "\n".join("  ".join(c.ljust(w) for c, w in zip(r, widths)).rstrip() for r in rows)
 
 
+def wants_reset(cmd: list[str]) -> bool:
+    """Uploaders that reset the board with DTR on open locally: avrdude, and arduino-cli upload."""
+    exe = os.path.basename(cmd[0]) if cmd else ""
+    return exe.startswith("avrdude") or (exe == "arduino-cli" and "upload" in cmd[1:])
+
+
 def esptool_cmd() -> list[str]:
     for exe in ("esptool", "esptool.py"):
         path = shutil.which(exe)
@@ -139,11 +145,12 @@ def main(argv: list[str] | None = None) -> int:
                    help="reset the board when a tool starts talking after 2 s of quiet (for avrdude/arduino-cli uploads)")
 
     p = sub.add_parser("run", help="run a command with {port} replaced by a local pty bridged to the device: "
-                                   "usbnet run <dev> -- arduino-cli monitor -p {port} -c baudrate=115200")
+                                   "usbnet run <dev> -- arduino-cli upload -p {port} -b arduino:avr:uno sketch")
     p.add_argument("device", nargs="?")
     p.add_argument("-b", "--baud", type=int, default=115200)
     p.add_argument("--reset-on-write", action="store_true",
-                   help="reset the board when the command starts talking after 2 s of quiet (experimental)")
+                   help="reset the board when the command starts talking after 2 s of quiet "
+                        "(on automatically for avrdude and arduino-cli upload)")
     p.add_argument("args", nargs=argparse.REMAINDER)
 
     p = sub.add_parser("launcher", help="USB missile launcher: up/down/left/right [ms], fire, stop, led on|off")
@@ -195,9 +202,23 @@ def main(argv: list[str] | None = None) -> int:
         if a.cmd == "run":
             import threading
             from .bridge import run_bridge
-            extra = a.args[1:] if a.args[:1] == ["--"] else a.args
+            extra = list(a.args)
+            # argparse.REMAINDER swallows options given after the device name; take ours back up to "--".
+            ours = extra[:extra.index("--")] if "--" in extra else []
+            extra = extra[len(ours):]
+            for opt in ours:
+                if opt == "--reset-on-write":
+                    a.reset_on_write = True
+                elif opt.startswith("-b") or opt.startswith("--baud"):
+                    raise UsbnetError("put -b/--baud before the device name")
+                else:
+                    raise UsbnetError(f"unknown option {opt}")
+            if extra[:1] == ["--"]:
+                extra = extra[1:]
             if not extra:
                 raise UsbnetError("nothing to run: usbnet run <dev> -- <command with {port}>")
+            if wants_reset(extra):
+                a.reset_on_write = True
             link = os.path.join("/tmp/usbnet", dev["name"])
             ready, stop = threading.Event(), threading.Event()
             t = threading.Thread(target=run_bridge, args=(dev["url"], a.baud, link, dev["name"]),

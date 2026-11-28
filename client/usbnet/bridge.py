@@ -29,6 +29,22 @@ def _speed_map() -> dict[int, int]:
 
 
 SPEEDS = _speed_map()
+TRACE = bool(os.environ.get("USBNET_TRACE"))
+T0 = time.monotonic()
+
+
+def trace(direction: str, data: bytes) -> None:
+    if TRACE:
+        print(f"{time.monotonic() - T0:8.3f} {direction} {data.hex(' ')}", file=sys.stderr)
+
+
+def collapse_repeats(data: bytes) -> bytes:
+    """If ``data`` is one short unit repeated (a tool's retries merged by the pty), return a single unit."""
+    n = len(data)
+    for size in range(1, n // 2 + 1):
+        if n % size == 0 and data[:size] * (n // size) == data:
+            return data[:size]
+    return data
 
 
 def pty_baud(fd: int) -> int | None:
@@ -77,6 +93,7 @@ def run_bridge(url: str, baud: int, link: str, name: str, reset_on_write: bool =
                 stop.set()
                 return
             if data:
+                trace("<-", data)
                 try:
                     os.write(master, data)
                 except OSError:
@@ -94,6 +111,7 @@ def run_bridge(url: str, baud: int, link: str, name: str, reset_on_write: bool =
                 except OSError:
                     data = b""
                 if data:
+                    trace("pty", data)
                     now = time.monotonic()
                     if reset_on_write and now - last_write > 2.0:
                         # A tool has started talking after a quiet spell: reset the board first, the way a local
@@ -103,16 +121,29 @@ def run_bridge(url: str, baud: int, link: str, name: str, reset_on_write: bool =
                         try:
                             holder[0].close()
                             holder[0] = serial.serial_for_url(url, baudrate=current, timeout=0.1)
-                            # Let the reset finish and the bootloader start, then send what the tool wrote
-                            # (held, not dropped: a dropped sync leaves the tool waiting out its reply timeout,
-                            # and the bootloader gives up meanwhile).
+                            # Let the reset finish and the bootloader start.
                             time.sleep(0.3)
                             holder[0].reset_input_buffer()
+                            # While we held the line the tool kept retrying (avrdude: sync, drain 250 ms, sync,
+                            # drain, sync and wait). Forward only its latest write: forwarding every retry gets
+                            # one reply per retry, the tool has already drained past the early ones, and every
+                            # later reply arrives one step out ("expect=0x10, resp=0x04").
+                            while select.select([master], [], [], 0)[0]:
+                                try:
+                                    newer = os.read(master, 4096)
+                                except OSError:
+                                    break
+                                if not newer:
+                                    break
+                                data = newer
+                            # The pty merges back-to-back writes, so the latest read can hold several retries.
+                            data = collapse_repeats(data)
                         finally:
                             reconnecting.clear()
                         print("reset board (tool started talking)", file=sys.stderr)
                         now = time.monotonic()
                     last_write = now
+                    trace("->", data)
                     holder[0].write(data)
             now = time.monotonic()
             if now - last_check > 0.5:

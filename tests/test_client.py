@@ -32,3 +32,18 @@ def test_table_lists_urls():
     t = cli.format_table(DEVS)
     assert "rfc2217://printpi.local:4002" in t and t.splitlines()[0].startswith("NAME")
     assert "KIND" in t.splitlines()[0]
+
+
+def test_collapse_repeats():
+    from usbnet.bridge import collapse_repeats
+    assert collapse_repeats(bytes.fromhex("30 20 30 20")) == bytes.fromhex("30 20")
+    assert collapse_repeats(bytes.fromhex("30 20 30 20 30 20")) == bytes.fromhex("30 20")
+    assert collapse_repeats(b"hello") == b"hello"
+    assert collapse_repeats(bytes.fromhex("41 81 20")) == bytes.fromhex("41 81 20")
+
+
+def test_wants_reset_for_uploaders_only():
+    assert cli.wants_reset(["arduino-cli", "upload", "-p", "{port}", "-b", "arduino:avr:uno", "x"])
+    assert cli.wants_reset(["/path/to/bin/avrdude", "-c", "arduino"])
+    assert not cli.wants_reset(["arduino-cli", "monitor", "-p", "{port}"])
+    assert not cli.wants_reset(["screen", "{port}", "115200"])
