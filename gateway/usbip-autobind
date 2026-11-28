@@ -1,0 +1,37 @@
+#!/bin/bash
+# Share a USB device over USB/IP unless it should stay local.
+#   Stays local: hubs, cameras (UVC), USB serial devices (published over RFC2217 by usbnet-gw instead),
+#   and anything listed in /etc/usbnet/exclude.
+#   Force a serial device onto USB/IP instead: list its vid:pid in /etc/usbnet/usbip-force.
+# Usage: usbip-autobind <busid>   |   usbip-autobind --all
+set -u
+CONF=/etc/usbnet
+ids() { cat "$@" 2>/dev/null | sed 's/#.*//' | awk 'NF{print tolower($1)}'; }
+
+bind_one() {
+  local b=$1 d=/sys/bus/usb/devices/$1
+  [[ -e $d/idVendor ]] || return 0
+  [[ $(cat "$d/bDeviceClass") == 09 ]] && return 0                                   # hub
+  local id; id="$(cat "$d/idVendor"):$(cat "$d/idProduct")"
+  local name; name="$(cat "$d/product" 2>/dev/null)"
+  if ids "$CONF/exclude" /etc/usbip-share/exclude | grep -qx "$id"; then
+    logger -t usbip-autobind "$b ($id $name) excluded, keeping local"; return 0
+  fi
+  if grep -qx 0e "$d"/"$b":*/bInterfaceClass 2>/dev/null; then
+    logger -t usbip-autobind "$b ($id $name) is a camera, keeping local"; return 0
+  fi
+  if ! ids "$CONF/usbip-force" | grep -qx "$id"; then
+    if compgen -G "$d/$b:*/tty*" >/dev/null || grep -qx 02 "$d"/"$b":*/bInterfaceClass 2>/dev/null; then
+      logger -t usbip-autobind "$b ($id $name) is serial, published by usbnet-gw (RFC2217)"; return 0
+    fi
+  fi
+  [[ $(readlink -f "$d/driver" 2>/dev/null) == */usbip-host ]] && return 0
+  usbip bind -b "$b" && logger -t usbip-autobind "shared $b ($id $name) over USB/IP"
+}
+
+if [[ ${1:-} == --all ]]; then
+  for d in /sys/bus/usb/devices/[0-9]*-*; do b=${d##*/}; [[ $b == *:* ]] || bind_one "$b"; done
+else
+  sleep 2   # let interface drivers (usb-serial, cdc_acm, uvcvideo) attach first
+  bind_one "$1"
+fi

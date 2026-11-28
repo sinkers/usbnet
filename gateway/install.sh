@@ -1,0 +1,59 @@
+#!/bin/bash
+# Install or update the usbnet gateway on a Raspberry Pi / Debian box. Run as root from the gateway/ directory:
+#   sudo ./install.sh
+# Or from your machine:  make gateway HOST=pi@printpi.local
+set -euo pipefail
+cd "$(dirname "$0")"
+[[ $EUID -eq 0 ]] || { echo "run as root (sudo)"; exit 1; }
+
+DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ser2net usbip >/dev/null
+
+install -d /etc/usbnet /var/lib/usbnet
+install -m 755 usbnet_gw.py /usr/local/sbin/usbnet-gw
+install -m 755 usbip-autobind /usr/local/sbin/usbip-autobind
+
+# Config files: create if missing, never overwrite the user's edits.
+if [[ ! -f /etc/usbnet/exclude ]]; then
+  if [[ -f /etc/usbip-share/exclude ]]; then cp /etc/usbip-share/exclude /etc/usbnet/exclude
+  else cat > /etc/usbnet/exclude <<'E'
+# vid:pid of USB devices to keep local on this machine: not shared over USB/IP or RFC2217.
+# Hubs and cameras are always kept local automatically.
+E
+  fi
+fi
+[[ -f /etc/usbnet/names ]] || cat > /etc/usbnet/names <<'E'
+# Friendly names for serial devices: <match> <name>
+# <match> is the USB serial number, the /dev/serial/by-id link name, or the default name shown by `usbnet ls`.
+# Example:
+#   A5069RR4   fuel-esp32
+E
+[[ -f /etc/usbnet/usbip-force ]] || cat > /etc/usbnet/usbip-force <<'E'
+# vid:pid of serial devices to share over USB/IP instead of RFC2217 (rarely needed).
+E
+# Old usbip-share location now points at the shared list.
+if [[ -f /etc/usbip-share/exclude && ! -L /etc/usbip-share/exclude ]]; then
+  mv /etc/usbip-share/exclude /etc/usbip-share/exclude.migrated
+  ln -s /etc/usbnet/exclude /etc/usbip-share/exclude
+fi
+
+# ser2net: use the generated config, reload on HUP.
+touch /etc/usbnet/ser2net.yaml
+if grep -q '^CONFFILE=' /etc/default/ser2net 2>/dev/null; then
+  sed -i 's|^CONFFILE=.*|CONFFILE="/etc/usbnet/ser2net.yaml"|' /etc/default/ser2net
+else
+  echo 'CONFFILE="/etc/usbnet/ser2net.yaml"' >> /etc/default/ser2net
+fi
+install -d /etc/systemd/system/ser2net.service.d
+install -m 644 systemd/ser2net.service.d/usbnet.conf /etc/systemd/system/ser2net.service.d/usbnet.conf
+
+echo usbip_host > /etc/modules-load.d/usbip.conf
+install -m 644 systemd/usbnet-gw.service systemd/usbipd.service systemd/usbip-bind@.service /etc/systemd/system/
+install -m 644 udev/90-usbip-autobind.rules /etc/udev/rules.d/
+
+systemctl daemon-reload
+udevadm control --reload
+systemctl enable -q ser2net usbipd usbnet-gw
+systemctl restart ser2net usbipd usbnet-gw
+sleep 2
+systemctl --no-pager --lines=0 status ser2net usbipd usbnet-gw | grep -E '●|Active:'
+curl -s localhost:3241/health; echo

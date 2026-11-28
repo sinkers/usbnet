@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "usbnet"
+version = "0.1.0"
+description = "Use USB serial devices (ESP32s, USB-serial adapters) plugged into a Raspberry Pi from your Mac or Linux box"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.9"
+dependencies = ["pyserial>=3.5"]
+
+[project.optional-dependencies]
+esp = ["esptool>=4.7"]
+dev = ["pytest>=7"]
+
+[project.scripts]
+usbnet = "usbnet.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "client"}
+packages = ["usbnet"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["client", "gateway"]

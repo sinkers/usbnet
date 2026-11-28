@@ -1,0 +1,13 @@
+[Unit]
+Description=USB/IP server (share non-serial USB devices over the network)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStartPre=/sbin/modprobe usbip_host
+ExecStart=/usr/sbin/usbipd
+ExecStartPost=/usr/local/sbin/usbip-autobind --all
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

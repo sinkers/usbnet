@@ -1,0 +1,8 @@
+[Unit]
+Description=Share USB device %i over USB/IP
+After=usbipd.service
+Requisite=usbipd.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/usbip-autobind %i
