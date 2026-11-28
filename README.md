@@ -107,6 +107,19 @@ Logs: `journalctl -u usbnet-gw`, `journalctl -t usbip-autobind`.
   UART port on dev kits that have both.
 - The `tty` bridge can't carry DTR/RTS, so use `usbnet esptool` / the URL for flashing and the pty for monitoring.
 
+## Tool compatibility (macOS client, tested 28 Nov 2026)
+| Tool | How | Result |
+|---|---|---|
+| esptool 5.7 | `usbnet esptool` / `rfc2217://` URL | works: `chip-id`, flasher stub, `read-flash` 256 KB at 115200 and 460800 byte-identical |
+| esptool at 921600 | `-b 921600` | **unreliable**: "Digest mismatch" on a 1 MB read, "Read more than expected" on a 256 KB read. Use the default 460800 |
+| pyserial | `serial_for_url("rfc2217://...?ign_set_control")` | works |
+| avrdude / `arduino-cli upload` to an AVR (Uno R3) | `usbnet run <dev> --reset-on-write -- avrdude ... -P {port}` | **doesn't work**: the reset reaches the bootloader, but replies to avrdude's early sync bytes arrive after it has drained its input and every later reply is one out ("expect=0x10, resp=0x04"). Fix planned: run avrdude on the gateway |
+| `arduino-cli monitor` / Arduino IDE serial monitor | `usbnet run <dev> -- arduino-cli monitor -p {port}` | **doesn't work**: it asks the pty for modem bits (`TIOCMGET`), which a pty doesn't have |
+| screen, minicom, picocom | `usbnet tty <dev>` then open `/tmp/usbnet/<dev>` | not tested yet |
+
+Opening an RFC2217 session to the gateway resets the board (pyserial asserts DTR on open and the server runs its reset
+sequence), as a local USB port usually does.
+
 ## Security
 RFC2217, the device API and USB/IP are **unauthenticated and unencrypted**. Run the gateway on a trusted LAN or tailnet only and
 never port-forward 3240/3241/4001+. Anyone who can reach a port can reflash the board on it.

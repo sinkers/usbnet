@@ -39,8 +39,8 @@ def pty_baud(fd: int) -> int | None:
     return SPEEDS.get(ospeed, ospeed if ospeed > 50 else None)
 
 
-def run_bridge(url: str, baud: int, link: str, name: str) -> int:
-    ser = serial.serial_for_url(url, baudrate=baud, timeout=0.1)
+def run_bridge(url: str, baud: int, link: str, name: str, reset_on_write: bool = False, ready=None, stop=None) -> int:
+    holder = [serial.serial_for_url(url, baudrate=baud, timeout=0.1)]
     master, slave = os.openpty()
     tty.setraw(slave)
     attrs = termios.tcgetattr(slave)
@@ -57,14 +57,22 @@ def run_bridge(url: str, baud: int, link: str, name: str) -> int:
         pass
     os.symlink(slave_path, link)
 
-    stop = threading.Event()
+    stop = stop or threading.Event()
     print(f"{name}: {url} <-> {slave_path} (also {link}) @ {baud}. Ctrl-C to stop.", file=sys.stderr)
+
+    reconnecting = threading.Event()
 
     def remote_to_pty():
         while not stop.is_set():
+            if reconnecting.is_set():
+                time.sleep(0.02)
+                continue
+            ser = holder[0]
             try:
                 data = ser.read(ser.in_waiting or 1)
-            except (serial.SerialException, OSError) as e:
+            except (serial.SerialException, OSError, AttributeError, TypeError) as e:
+                if reconnecting.is_set() or not ser.is_open:
+                    continue
                 print(f"remote closed: {e}", file=sys.stderr)
                 stop.set()
                 return
@@ -77,6 +85,7 @@ def run_bridge(url: str, baud: int, link: str, name: str) -> int:
     def pty_to_remote():
         current = baud
         last_check = 0.0
+        last_write = 0.0
         while not stop.is_set():
             r, _, _ = select.select([master], [], [], 0.2)
             if r:
@@ -85,19 +94,41 @@ def run_bridge(url: str, baud: int, link: str, name: str) -> int:
                 except OSError:
                     data = b""
                 if data:
-                    ser.write(data)
+                    now = time.monotonic()
+                    if reset_on_write and now - last_write > 2.0:
+                        # A tool has started talking after a quiet spell: reset the board first, the way a local
+                        # port's DTR toggle on open would (Arduino bootloaders, ESP boards). Opening an RFC2217
+                        # session makes the gateway's server run the reset sequence locally, so reconnect.
+                        reconnecting.set()
+                        try:
+                            holder[0].close()
+                            holder[0] = serial.serial_for_url(url, baudrate=current, timeout=0.1)
+                            # Let the reset finish and the bootloader start, then send what the tool wrote
+                            # (held, not dropped: a dropped sync leaves the tool waiting out its reply timeout,
+                            # and the bootloader gives up meanwhile).
+                            time.sleep(0.3)
+                            holder[0].reset_input_buffer()
+                        finally:
+                            reconnecting.clear()
+                        print("reset board (tool started talking)", file=sys.stderr)
+                        now = time.monotonic()
+                    last_write = now
+                    holder[0].write(data)
             now = time.monotonic()
             if now - last_check > 0.5:
                 last_check = now
                 b = pty_baud(slave)
                 if b and b != current:
-                    ser.baudrate = current = b
+                    holder[0].baudrate = current = b
                     print(f"baud -> {b}", file=sys.stderr)
 
     threads = [threading.Thread(target=f, daemon=True) for f in (remote_to_pty, pty_to_remote)]
     for t in threads:
         t.start()
-    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    if ready is not None:
+        ready.set()
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, lambda *_: stop.set())
     try:
         while not stop.is_set():
             time.sleep(0.2)
@@ -109,5 +140,5 @@ def run_bridge(url: str, baud: int, link: str, name: str) -> int:
             os.unlink(link)
         except OSError:
             pass
-        ser.close()
+        holder[0].close()
     return 0

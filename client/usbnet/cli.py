@@ -4,6 +4,7 @@
     usbnet url esp32                print the rfc2217:// URL (for pyserial, esptool, PlatformIO, ...)
     usbnet monitor esp32 -b 115200  interactive serial monitor
     usbnet reset esp32              reset the board (pulse RTS/EN), e.g. to see its boot log in a monitor
+    usbnet run uno -- arduino-cli monitor -p {port} -c baudrate=115200   any tool that needs a port path
     usbnet tty esp32                make a local pseudo-terminal (e.g. /tmp/usbnet/esp32) for tools that need a tty
     usbnet esptool esp32 -- flash-id          run esptool against the device
     usbnet launcher left 500        USB missile launcher: up/down/left/right [ms], fire, stop, led on|off
@@ -134,6 +135,16 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("device", nargs="?")
     p.add_argument("-b", "--baud", type=int, default=115200)
     p.add_argument("--link", help="symlink path for the pty (default /tmp/usbnet/<name>)")
+    p.add_argument("--reset-on-write", action="store_true",
+                   help="reset the board when a tool starts talking after 2 s of quiet (for avrdude/arduino-cli uploads)")
+
+    p = sub.add_parser("run", help="run a command with {port} replaced by a local pty bridged to the device: "
+                                   "usbnet run <dev> -- arduino-cli monitor -p {port} -c baudrate=115200")
+    p.add_argument("device", nargs="?")
+    p.add_argument("-b", "--baud", type=int, default=115200)
+    p.add_argument("--reset-on-write", action="store_true",
+                   help="reset the board when the command starts talking after 2 s of quiet (experimental)")
+    p.add_argument("args", nargs=argparse.REMAINDER)
 
     p = sub.add_parser("launcher", help="USB missile launcher: up/down/left/right [ms], fire, stop, led on|off")
     p.add_argument("action", choices=["up", "down", "left", "right", "fire", "stop", "led"])
@@ -180,7 +191,27 @@ def main(argv: list[str] | None = None) -> int:
         if a.cmd == "tty":
             from .bridge import run_bridge
             link = a.link or os.path.join("/tmp/usbnet", dev["name"])
-            return run_bridge(dev["url"], a.baud, link, dev["name"])
+            return run_bridge(dev["url"], a.baud, link, dev["name"], reset_on_write=a.reset_on_write)
+        if a.cmd == "run":
+            import threading
+            from .bridge import run_bridge
+            extra = a.args[1:] if a.args[:1] == ["--"] else a.args
+            if not extra:
+                raise UsbnetError("nothing to run: usbnet run <dev> -- <command with {port}>")
+            link = os.path.join("/tmp/usbnet", dev["name"])
+            ready, stop = threading.Event(), threading.Event()
+            t = threading.Thread(target=run_bridge, args=(dev["url"], a.baud, link, dev["name"]),
+                                 kwargs={"reset_on_write": a.reset_on_write, "ready": ready, "stop": stop}, daemon=True)
+            t.start()
+            if not ready.wait(15):
+                raise UsbnetError("bridge did not start")
+            cmd = [x.replace("{port}", link) for x in extra]
+            print("+ " + " ".join(cmd), file=sys.stderr)
+            try:
+                return subprocess.call(cmd)
+            finally:
+                stop.set()
+                t.join(3)
         if a.cmd == "esptool":
             extra = a.args[1:] if a.args[:1] == ["--"] else a.args
             cmd = esptool_cmd() + ["--port", dev["url"]] + extra
